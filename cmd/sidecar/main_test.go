@@ -24,6 +24,7 @@ import (
 	"github.com/pallotron/coredns-netbox/internal/netboxclient"
 	"github.com/pallotron/coredns-netbox/internal/shrinkguard"
 	"github.com/pallotron/coredns-netbox/internal/zonediscovery"
+	"github.com/pallotron/coredns-netbox/internal/zonegen"
 )
 
 func TestRegisterHealth(t *testing.T) {
@@ -459,4 +460,39 @@ func TestFetchNetboxFetchesIPsAndDevicesConcurrently(t *testing.T) {
 
 	_, _, err := fetchWith(t, srv, m, shrinkguard.Baseline{}, nil)
 	require.NoError(t, err, "IP and device fetches must overlap")
+}
+
+// Round-robin: several NetBox IP addresses sharing one explicit dns_name must
+// all be published as A records under that single name (one RRset), and each
+// must keep its own PTR.
+func TestEnrichRoundRobinExplicitDNSName(t *testing.T) {
+	cat, err := ipcategorizer.NewCategorizer("(?i)bmc|idrac", "^lo$", "storage", "mgmt", "(?i)mgmt|^eno[0-9]", "example.org")
+	require.NoError(t, err)
+
+	records := []netboxclient.IPRecord{
+		{ID: 1, Address: "10.1.0.11", Family: 4, DNSName: "rr.example.org"},
+		{ID: 2, Address: "10.1.0.12", Family: 4, DNSName: "rr.example.org"},
+		{ID: 3, Address: "10.1.0.13", Family: 4, DNSName: "rr"}, // bare name, qualified with the suffix
+	}
+
+	enriched := enrichRecordsWithDeviceNames(records, nil, cat, "example.org", nil, false, nil)
+
+	fwd := zonegen.NewGenerator(zonegen.ZoneConfig{
+		Origin: "example.org", PrimaryNS: "ns1.example.org.", AdminEmail: "admin.example.org.", TTL: 300,
+	}, "")
+	content, _, _, err := fwd.Generate(enriched)
+	require.NoError(t, err)
+	for _, ip := range []string{"10.1.0.11", "10.1.0.12", "10.1.0.13"} {
+		assert.Contains(t, content, "rr IN A "+ip, "round-robin A record for %s must be published", ip)
+	}
+
+	rev, err := zonediscovery.NewReverseZoneDiscoverer([]string{"10.in-addr.arpa"}, nil).Discover(enriched)
+	require.NoError(t, err)
+	var ptrs []string
+	for _, r := range rev["10.in-addr.arpa"] {
+		ptrs = append(ptrs, r.Address+"->"+r.DNSName)
+	}
+	assert.ElementsMatch(t, []string{
+		"11.0.1->rr.example.org", "12.0.1->rr.example.org", "13.0.1->rr.example.org",
+	}, ptrs, "each explicit dns_name record keeps its own PTR")
 }

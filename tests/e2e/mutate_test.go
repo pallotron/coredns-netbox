@@ -500,3 +500,78 @@ print("created", 1 + len(hostile))`)
 		require.NoError(t, e.Error, "AXFR envelope must parse")
 	}
 }
+
+// Round-robin: several NetBox IP addresses sharing one explicit dns_name are
+// served as ONE A RRset carrying every address, each address keeps its own
+// PTR, and removing one IP shrinks the set without disturbing the others.
+// This is how a multi-address name (e.g. in a lab zone) is created: one IP
+// address object per target, all with the same dns_name.
+func TestMutate_RoundRobinSharedDNSName(t *testing.T) {
+	waitForPrimary(t)
+
+	const dnsName = "rr-mutate.dc1.mycompany.com" // ORM value keeps the DC label; STRIP_DC_LABEL removes it
+	fqdn := hostFQDN("rr-mutate", "dc1")
+	addrs := []string{"10.76.0.1", "10.76.0.2", "10.76.0.3"}
+
+	t.Cleanup(func() {
+		netboxORM(t, fmt.Sprintf(`from ipam.models import IPAddress
+deleted, _ = IPAddress.objects.filter(dns_name=%q).delete()
+print(deleted)`, dnsName))
+		forcePollAndWait(t)
+		waitNameGone(t, fqdn, dns.TypeA, cleanupConverge)
+	})
+
+	// aSet returns the A addresses a server answers for fqdn.
+	aSet := func(server string) (map[string]bool, bool) {
+		r, ok := tryQueryServer(fqdn, dns.TypeA, server)
+		if !ok {
+			return nil, false
+		}
+		got := map[string]bool{}
+		for _, ans := range r.Answer {
+			if a, ok := ans.(*dns.A); ok {
+				got[a.A.String()] = true
+			}
+		}
+		return got, true
+	}
+	waitSet := func(want []string) {
+		t.Helper()
+		waitAllServers(t, 25*time.Second, func(server string) bool {
+			got, ok := aSet(server)
+			if !ok || len(got) != len(want) {
+				return false
+			}
+			for _, w := range want {
+				if !got[w] {
+					return false
+				}
+			}
+			return true
+		}, "%s must resolve to exactly %v on every replica", fqdn, want)
+	}
+
+	// Create three IPs sharing one dns_name.
+	for _, a := range addrs {
+		netboxORM(t, fmt.Sprintf(`from ipam.models import IPAddress
+IPAddress.objects.create(address="%s/24", dns_name=%q, status="active")
+print("created")`, a, dnsName))
+	}
+	forcePollAndWait(t)
+	waitSet(addrs)
+	for _, a := range addrs {
+		waitForPTR(t, a, fqdn, 25*time.Second)
+	}
+
+	// Remove one: the RRset shrinks to the other two, the removed PTR goes.
+	netboxORM(t, `from ipam.models import IPAddress
+deleted, _ = IPAddress.objects.filter(address="10.76.0.2/24").delete()
+print(deleted)`)
+	forcePollAndWait(t)
+	waitSet([]string{"10.76.0.1", "10.76.0.3"})
+	gonePTR, err := dns.ReverseAddr("10.76.0.2")
+	require.NoError(t, err)
+	waitNameGone(t, gonePTR, dns.TypePTR, 25*time.Second)
+	waitForPTR(t, "10.76.0.1", fqdn, 25*time.Second)
+	waitForPTR(t, "10.76.0.3", fqdn, 25*time.Second)
+}
