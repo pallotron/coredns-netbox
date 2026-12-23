@@ -48,19 +48,21 @@ func TestFetchDevices(t *testing.T) {
 }
 
 func TestFetchDevicesRequestsReducedFields(t *testing.T) {
-	// NetBox 4.6 and earlier run the per-row config-context aggregation when
-	// serializing full device objects, so a fleet-sized fetch is ~20x larger
-	// and slower than one restricted to the fields the sidecar parses.
+	// NetBox 4.6 and earlier run the per-row config-context aggregation for
+	// every device row unless exclude=config_context is sent; fields= alone
+	// only trims the response (~20x smaller) without skipping the subquery.
 	// NetBox ignores unknown names in fields= (oob_ip on VMs), so both
 	// endpoints can share one list.
-	var deviceFields, vmFields atomic.Value
+	var deviceFields, vmFields, deviceExclude, vmExclude atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/dcim/devices/":
 			deviceFields.Store(r.URL.Query().Get("fields"))
+			deviceExclude.Store(r.URL.Query().Get("exclude"))
 		case "/api/virtualization/virtual-machines/":
 			vmFields.Store(r.URL.Query().Get("fields"))
+			vmExclude.Store(r.URL.Query().Get("exclude"))
 		}
 		_, _ = fmt.Fprint(w, `{"count": 0, "results": []}`)
 	}))
@@ -75,6 +77,11 @@ func TestFetchDevicesRequestsReducedFields(t *testing.T) {
 	const want = "id,name,status,primary_ip4,oob_ip"
 	assert.Equal(t, want, deviceFields.Load(), "device fetch should request only the parsed fields")
 	assert.Equal(t, want, vmFields.Load(), "VM fetch should request only the parsed fields")
+
+	// fields= trims the response but NetBox 4.6 still runs the per-row
+	// config-context subquery; only exclude=config_context skips it.
+	assert.Equal(t, "config_context", deviceExclude.Load(), "device fetch should skip the config-context subquery")
+	assert.Equal(t, "config_context", vmExclude.Load(), "VM fetch should skip the config-context subquery")
 }
 
 func TestFetchDevicesPagination(t *testing.T) {
